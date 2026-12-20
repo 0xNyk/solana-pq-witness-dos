@@ -1,0 +1,870 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 90eb132..040330b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8212,6 +8212,7 @@ dependencies = [
+  "solana-cost-model",
+  "solana-entry",
+  "solana-hash",
++ "solana-instruction 4.0.0",
+  "solana-keypair",
+  "solana-measure",
+  "solana-merkle-tree",
+@@ -8221,6 +8222,7 @@ dependencies = [
+  "solana-perf",
+  "solana-pubkey 4.4.0",
+  "solana-runtime-transaction",
++ "solana-sdk-ids",
+  "solana-sha256-hasher",
+  "solana-signature",
+  "solana-signer",
+diff --git a/cost-model/src/block_cost_limits.rs b/cost-model/src/block_cost_limits.rs
+index caa18b6..d953ec9 100644
+--- a/cost-model/src/block_cost_limits.rs
++++ b/cost-model/src/block_cost_limits.rs
+@@ -18,6 +18,11 @@ pub const SECP256R1_VERIFY_COST: u64 = COMPUTE_UNIT_TO_US_RATIO * 160;
+ pub const WRITE_LOCK_UNITS: u64 = COMPUTE_UNIT_TO_US_RATIO * 10;
+ /// Number of data bytes per compute units
+ pub const INSTRUCTION_DATA_BYTES_COST: u64 = 140 /*bytes per us*/ / COMPUTE_UNIT_TO_US_RATIO;
++/// Compute units charged per signature witness wire byte exceeding the 65-byte Ed25519 baseline
++/// when `enable_pq_witness_byte_pricing` is active.
++/// Calibrated at 4 CU/byte so ML-DSA-44 transactions cannot saturate DEFAULT_MAX_DATA_SHREDS_PER_SLOT
++/// (32,768 data shreds = 31.56 MB/slot) before hitting either the 60M or 100M CU block limit.
++pub const SIGNATURE_WITNESS_BYTE_COST: u64 = 4;
+ 
+ /// Number of compute units that a block is allowed. A block's compute units are
+ /// accumulated by Transactions added to it; A transaction's compute units are
+diff --git a/cost-model/src/cost_model.rs b/cost-model/src/cost_model.rs
+index ee85793..7732e81 100644
+--- a/cost-model/src/cost_model.rs
++++ b/cost-model/src/cost_model.rs
+@@ -109,7 +109,7 @@ impl CostModel {
+         data_bytes_cost: u16,
+         feature_set: &FeatureSet,
+     ) -> TransactionCost {
+-        let signature_cost = Self::get_signature_cost(transaction);
++        let signature_cost = Self::get_signature_cost(transaction, feature_set);
+         let write_lock_cost = Self::get_write_lock_cost(num_write_locks);
+ 
+         let allocated_accounts_data_size =
+@@ -126,10 +126,13 @@ impl CostModel {
+     }
+ 
+     /// Returns signature details and the total signature cost
+-    fn get_signature_cost(transaction: &impl TransactionMeta) -> u64 {
++    fn get_signature_cost(
++        transaction: &impl TransactionMeta,
++        feature_set: &FeatureSet,
++    ) -> u64 {
+         let signatures_count_detail = transaction.signature_details();
+ 
+-        signatures_count_detail
++        let base_cost = signatures_count_detail
+             .num_transaction_signatures()
+             .saturating_mul(SIGNATURE_COST)
+             .saturating_add(
+@@ -146,7 +149,17 @@ impl CostModel {
+                 signatures_count_detail
+                     .num_secp256r1_instruction_signatures()
+                     .saturating_mul(SECP256R1_VERIFY_COST),
++            );
++
++        if feature_set.is_active(&agave_feature_set::enable_pq_witness_byte_pricing::id()) {
++            base_cost.saturating_add(
++                transaction
++                    .excess_signature_witness_bytes()
++                    .saturating_mul(SIGNATURE_WITNESS_BYTE_COST),
+             )
++        } else {
++            base_cost
++        }
+     }
+ 
+     /// Returns the total write-lock cost.
+@@ -619,9 +632,76 @@ mod tests {
+         )
+         .unwrap();
+ 
+-        let v2_cost = cost(v2);
+-        assert_eq!(v2_cost.signature_cost(), 2 * SIGNATURE_COST);
+-        assert_eq!(v2_cost.sum(), cost(v1).sum());
++        let mut feature_set_off = FeatureSet::all_enabled();
++        feature_set_off.deactivate(&agave_feature_set::enable_pq_witness_byte_pricing::id());
++        let rt_v1 = RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
++            v1.clone(),
++            MessageHash::Compute,
++        )
++        .unwrap();
++        let rt_v2 = RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
++            v2.clone(),
++            MessageHash::Compute,
++        )
++        .unwrap();
++
++        // Feature OFF: backwards-compatible flat signature cost
++        let v2_cost_off = CostModel::calculate_cost(&rt_v2, &feature_set_off);
++        let v1_cost_off = CostModel::calculate_cost(&rt_v1, &feature_set_off);
++        assert_eq!(v2_cost_off.signature_cost(), 2 * SIGNATURE_COST);
++        assert_eq!(v2_cost_off.sum(), v1_cost_off.sum());
++
++        // Feature ON: excess ML-DSA-44 witness bytes (3,734 - 65 = 3,669 B) priced at 4 CU/byte
++        let v2_cost_on = CostModel::calculate_cost(&rt_v2, &feature_set);
++        let expected_witness_cu = 3_669 * SIGNATURE_WITNESS_BYTE_COST;
++        assert_eq!(
++            v2_cost_on.signature_cost(),
++            2 * SIGNATURE_COST + expected_witness_cu
++        );
++        assert_eq!(v2_cost_on.sum(), cost(v1).sum() + expected_witness_cu);
++    }
++
++    #[test]
++    fn test_pq_witness_byte_pricing_blocks_shred_starvation() {
++        let blockhash = Hash::new_unique();
++        let ml1 = solana_ml_dsa_keypair::MlDsa44Keypair::from_seed(&[11; 32]);
++        let ml2 = solana_ml_dsa_keypair::MlDsa44Keypair::from_seed(&[22; 32]);
++        let ix = solana_instruction::Instruction::new_with_bytes(
++            system_program::ID,
++            &[0u8; 4],
++            vec![
++                solana_instruction::AccountMeta::new(ml1.address(), true),
++                solana_instruction::AccountMeta::new_readonly(ml2.address(), true),
++            ],
++        );
++        let msg = v1::Message::try_compile_with_config(
++            &ml1.address(),
++            &[ix],
++            blockhash,
++            v1::TransactionConfig::empty()
++                .with_compute_unit_limit(150)
++                .with_loaded_accounts_data_size_limit(32 * 1024),
++        )
++        .unwrap();
++        let tx = VersionedTransaction::try_new_typed(
++            VersionedMessage::V2(msg),
++            &[&ml1, &ml2],
++        )
++        .unwrap();
++        let rt_tx = RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
++            tx,
++            MessageHash::Compute,
++        )
++        .unwrap();
++
++        let feature_set_on = FeatureSet::all_enabled();
++        let cost_on = CostModel::calculate_cost(&rt_tx, &feature_set_on);
++
++        // 4,138 2-signer ML-DSA-44 txs saturate 32,768 data shreds (31.56 MB).
++        // With witness byte pricing active, 4,138 txs must exceed both 60M and 100M CU block limits.
++        let total_cu_for_shred_cap = cost_on.sum().saturating_mul(4_138);
++        assert!(total_cu_for_shred_cap > MAX_BLOCK_UNITS_SIMD_0256);
++        assert!(total_cu_for_shred_cap > MAX_BLOCK_UNITS_SIMD_0286);
+     }
+ 
+     #[test]
+diff --git a/entry/Cargo.toml b/entry/Cargo.toml
+index 8cc6cc7..ccbeaae 100644
+--- a/entry/Cargo.toml
++++ b/entry/Cargo.toml
+@@ -37,6 +37,8 @@ solana-cost-model = { workspace = true }
+ solana-hash = { workspace = true, features = ["wincode"] }
+ solana-measure = { workspace = true }
+ solana-merkle-tree = { workspace = true }
++solana-message = { workspace = true, features = ["wincode"] }
++solana-signature = { workspace = true }
+ solana-packet = { workspace = true }
+ solana-perf = { workspace = true }
+ solana-runtime-transaction = { workspace = true }
+@@ -53,7 +55,9 @@ agave-reserved-account-keys = { path = "../reserved-account-keys", features = ["
+ criterion = { workspace = true }
+ rand = { workspace = true }
+ solana-entry = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
++solana-instruction = { workspace = true }
+ solana-keypair = { workspace = true }
++solana-sdk-ids = { workspace = true }
+ solana-message = { workspace = true }
+ solana-ml-dsa-keypair = { workspace = true }
+ solana-perf = { path = "../perf", features = ["agave-unstable-api", "dev-context-only-utils"] }
+diff --git a/entry/src/lib.rs b/entry/src/lib.rs
+index 293ddb5..1d28f39 100644
+--- a/entry/src/lib.rs
++++ b/entry/src/lib.rs
+@@ -5,3 +5,4 @@ pub mod block_component_parser;
+ pub mod entry;
+ pub mod poh;
+ pub mod recorder_message;
++pub mod witness;
+diff --git a/entry/src/witness.rs b/entry/src/witness.rs
+new file mode 100644
+index 0000000..2555881
+--- /dev/null
++++ b/entry/src/witness.rs
+@@ -0,0 +1,345 @@
++//! Merkle-committed prunable post-quantum witness separation for Solana entries.
++//!
++//! In SIMD-0759, `Entry::hash_transactions` commits only to raw signature bytes
++//! (`signature.signature()`), excluding `scheme`, `bump`, and `public_key`.
++//! This module separates typed signature witnesses from transaction messages into
++//! a prunable `EntryWitnessBundle` committed by a domain-separated SHA-256 Merkle
++//! root (`witness_root`) over `(tx_index, scheme, bump, public_key, signature)`.
++//!
++//! Validators and archival RPC nodes can persist `PrunedEntry` in the primary
++//! ledger column family and store `EntryWitnessBundle` in a dedicated `pq_witness`
++//! column family that is safely pruned after finality + retention window without
++//! breaking transaction lookup, message replay, or commitment verification.
++
++use {
++    crate::entry::{Entry, next_hash},
++    solana_hash::Hash,
++    solana_merkle_tree::MerkleTree,
++    solana_message::VersionedMessage,
++    solana_sha256_hasher::hashv,
++    solana_signature::Signature,
++    solana_transaction::versioned::VersionedTransaction,
++    solana_typed_signature::{SignatureScheme, TypedSignature, TypedSignatures},
++    thiserror::Error,
++    wincode::{SchemaRead, SchemaWrite},
++};
++
++const WITNESS_LEAF_DOMAIN: &[u8] = b"solana-pq-witness-leaf-v1";
++
++#[derive(Debug, Error, PartialEq, Eq)]
++pub enum WitnessError {
++    #[error("witness root mismatch between pruned entry and bundle")]
++    WitnessRootMismatch,
++    #[error("transaction count mismatch between pruned entry and witness bundle")]
++    TransactionCountMismatch,
++    #[error("transaction index mismatch at position {expected}, found {found}")]
++    TransactionIndexMismatch { expected: u32, found: u32 },
++    #[error("unknown signature scheme byte {0}")]
++    UnknownScheme(u8),
++    #[error("invalid signature bytes for scheme {0}")]
++    InvalidSignatureBytes(u8),
++    #[error("reconstructed entry PoH hash mismatch")]
++    PohHashMismatch,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
++pub struct DetachedSignatureWitness {
++    pub scheme: u8,
++    pub bump: u8,
++    pub public_key: Vec<u8>,
++    pub signature: Vec<u8>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
++pub struct DetachedTransactionWitness {
++    pub tx_index: u32,
++    pub signatures: Vec<DetachedSignatureWitness>,
++}
++
++/// Base entry persisted in the primary blockstore after detaching PQ signature witnesses.
++#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
++pub struct PrunedEntry {
++    pub num_hashes: u64,
++    pub hash: Hash,
++    pub witness_root: Hash,
++    pub base_messages: Vec<VersionedMessage>,
++}
++
++/// Prunable witness bundle stored in a dedicated RocksDB column family (`pq_witness`).
++#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
++pub struct EntryWitnessBundle {
++    pub witness_root: Hash,
++    pub transactions: Vec<DetachedTransactionWitness>,
++}
++
++fn leaf_hash(tx_index: u32, witness: &DetachedSignatureWitness) -> Hash {
++    let idx_bytes = tx_index.to_le_bytes();
++    let scheme_byte = [witness.scheme];
++    let bump_byte = [witness.bump];
++    let pk_len = (witness.public_key.len() as u32).to_le_bytes();
++    let sig_len = (witness.signature.len() as u32).to_le_bytes();
++    hashv(&[
++        WITNESS_LEAF_DOMAIN,
++        &idx_bytes,
++        &scheme_byte,
++        &bump_byte,
++        &pk_len,
++        &witness.public_key,
++        &sig_len,
++        &witness.signature,
++    ])
++}
++
++fn detach_signature(sig: TypedSignature<'_>) -> DetachedSignatureWitness {
++    let scheme = match sig.scheme() {
++        SignatureScheme::Ed25519 => 0u8,
++        SignatureScheme::MlDsa44 => 1u8,
++    };
++    DetachedSignatureWitness {
++        scheme,
++        bump: sig.bump(),
++        public_key: sig.public_key().to_vec(),
++        signature: sig.signature().to_vec(),
++    }
++}
++
++/// Compute the Merkle root over all typed signature witnesses in `transactions`.
++pub fn compute_witness_root(transactions: &[VersionedTransaction]) -> Hash {
++    let leaves: Vec<Hash> = transactions
++        .iter()
++        .enumerate()
++        .flat_map(|(tx_idx, tx)| {
++            tx.signatures
++                .iter()
++                .map(move |sig| leaf_hash(tx_idx as u32, &detach_signature(sig)))
++        })
++        .collect();
++    if leaves.is_empty() {
++        return Hash::default();
++    }
++    let tree = MerkleTree::new(&leaves);
++    *tree.get_root().unwrap_or(&Hash::default())
++}
++
++/// Compute the Merkle root directly from a detached `EntryWitnessBundle`.
++pub fn compute_bundle_witness_root(bundle: &EntryWitnessBundle) -> Hash {
++    let leaves: Vec<Hash> = bundle
++        .transactions
++        .iter()
++        .flat_map(|tx_w| {
++            tx_w.signatures
++                .iter()
++                .map(move |sig_w| leaf_hash(tx_w.tx_index, sig_w))
++        })
++        .collect();
++    if leaves.is_empty() {
++        return Hash::default();
++    }
++    let tree = MerkleTree::new(&leaves);
++    *tree.get_root().unwrap_or(&Hash::default())
++}
++
++/// Split an `Entry` into a compact `PrunedEntry` (messages + `witness_root`) and
++/// a prunable `EntryWitnessBundle` (all typed signatures).
++pub fn split_entry_witnesses(entry: &Entry) -> (PrunedEntry, EntryWitnessBundle) {
++    let mut tx_witnesses = Vec::with_capacity(entry.transactions.len());
++    let mut base_messages = Vec::with_capacity(entry.transactions.len());
++
++    for (tx_idx, tx) in entry.transactions.iter().enumerate() {
++        base_messages.push(tx.message.clone());
++        let signatures = tx.signatures.iter().map(detach_signature).collect();
++        tx_witnesses.push(DetachedTransactionWitness {
++            tx_index: tx_idx as u32,
++            signatures,
++        });
++    }
++
++    let witness_root = compute_witness_root(&entry.transactions);
++    let pruned = PrunedEntry {
++        num_hashes: entry.num_hashes,
++        hash: entry.hash,
++        witness_root,
++        base_messages,
++    };
++    let bundle = EntryWitnessBundle {
++        witness_root,
++        transactions: tx_witnesses,
++    };
++    (pruned, bundle)
++}
++
++/// Verify that `bundle` matches `pruned.witness_root` and has matching transaction indices.
++pub fn verify_witness_bundle(pruned: &PrunedEntry, bundle: &EntryWitnessBundle) -> bool {
++    if pruned.base_messages.len() != bundle.transactions.len() {
++        return false;
++    }
++    if pruned.witness_root != bundle.witness_root {
++        return false;
++    }
++    for (idx, tx_w) in bundle.transactions.iter().enumerate() {
++        if tx_w.tx_index != idx as u32 {
++            return false;
++        }
++    }
++    compute_bundle_witness_root(bundle) == pruned.witness_root
++}
++
++/// Reconstruct a full `Entry` from `PrunedEntry` + `EntryWitnessBundle` and verify
++/// both `witness_root` and PoH `entry.hash` against `prev_hash`.
++pub fn reconstruct_entry(
++    prev_hash: &Hash,
++    pruned: &PrunedEntry,
++    bundle: &EntryWitnessBundle,
++) -> Result<Entry, WitnessError> {
++    if pruned.base_messages.len() != bundle.transactions.len() {
++        return Err(WitnessError::TransactionCountMismatch);
++    }
++    if pruned.witness_root != bundle.witness_root
++        || compute_bundle_witness_root(bundle) != pruned.witness_root
++    {
++        return Err(WitnessError::WitnessRootMismatch);
++    }
++
++    let mut transactions = Vec::with_capacity(pruned.base_messages.len());
++    for (idx, (msg, tx_w)) in pruned
++        .base_messages
++        .iter()
++        .zip(bundle.transactions.iter())
++        .enumerate()
++    {
++        if tx_w.tx_index != idx as u32 {
++            return Err(WitnessError::TransactionIndexMismatch {
++                expected: idx as u32,
++                found: tx_w.tx_index,
++            });
++        }
++        let signatures = match msg {
++            VersionedMessage::V2(_) => {
++                let mut raw = Vec::new();
++                for sig_w in &tx_w.signatures {
++                    match sig_w.scheme {
++                        0 => {
++                            if sig_w.signature.len() != 64 || !sig_w.public_key.is_empty() {
++                                return Err(WitnessError::InvalidSignatureBytes(0));
++                            }
++                            raw.push(0u8);
++                            raw.extend_from_slice(&sig_w.signature);
++                        }
++                        1 => {
++                            if sig_w.public_key.len() != 1312 || sig_w.signature.len() != 2420 {
++                                return Err(WitnessError::InvalidSignatureBytes(1));
++                            }
++                            raw.push(1u8);
++                            raw.push(sig_w.bump);
++                            raw.extend_from_slice(&sig_w.public_key);
++                            raw.extend_from_slice(&sig_w.signature);
++                        }
++                        other => return Err(WitnessError::UnknownScheme(other)),
++                    }
++                }
++                TypedSignatures::from_prefixed_bytes(&raw)
++                    .map_err(|_| WitnessError::InvalidSignatureBytes(1))?
++            }
++            _ => {
++                let mut ed_sigs = Vec::with_capacity(tx_w.signatures.len());
++                for sig_w in &tx_w.signatures {
++                    let sig = Signature::try_from(sig_w.signature.as_slice())
++                        .map_err(|_| WitnessError::InvalidSignatureBytes(0))?;
++                    ed_sigs.push(sig);
++                }
++                TypedSignatures::from(ed_sigs)
++            }
++        };
++        transactions.push(VersionedTransaction {
++            signatures,
++            message: msg.clone(),
++        });
++    }
++
++    let expected_hash = next_hash(prev_hash, pruned.num_hashes, &transactions);
++    if expected_hash != pruned.hash {
++        return Err(WitnessError::PohHashMismatch);
++    }
++
++    Ok(Entry {
++        num_hashes: pruned.num_hashes,
++        hash: pruned.hash,
++        transactions,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use {
++        super::*,
++        solana_instruction::{AccountMeta, Instruction},
++        solana_message::v1,
++        solana_ml_dsa_keypair::MlDsa44Keypair,
++        solana_sdk_ids::system_program,
++        solana_typed_signature::TypedSigner,
++    };
++
++    fn make_mldsa44_2sig_tx(seed1: u8, seed2: u8, blockhash: Hash) -> VersionedTransaction {
++        let ml1 = MlDsa44Keypair::from_seed(&[seed1; 32]);
++        let ml2 = MlDsa44Keypair::from_seed(&[seed2; 32]);
++        let ix = Instruction::new_with_bytes(
++            system_program::ID,
++            &[0u8; 4],
++            vec![
++                AccountMeta::new(ml1.address(), true),
++                AccountMeta::new_readonly(ml2.address(), true),
++            ],
++        );
++        let msg = v1::Message::try_compile_with_config(
++            &ml1.address(),
++            &[ix],
++            blockhash,
++            v1::TransactionConfig::empty()
++                .with_compute_unit_limit(150)
++                .with_loaded_accounts_data_size_limit(32 * 1024),
++        )
++        .unwrap();
++        VersionedTransaction::try_new_typed(
++            VersionedMessage::V2(msg),
++            &[&ml1 as &dyn TypedSigner, &ml2 as &dyn TypedSigner],
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn test_pq_witness_split_verify_reconstruct_and_prune_savings() {
++        let prev_hash = Hash::new_unique();
++        let tx = make_mldsa44_2sig_tx(1, 2, prev_hash);
++        let txs = vec![tx; 8];
++        let entry = Entry {
++            num_hashes: 1,
++            hash: next_hash(&prev_hash, 1, &txs),
++            transactions: txs,
++        };
++
++        let full_bytes = wincode::serialize(&entry).unwrap().len();
++        let (pruned, mut bundle) = split_entry_witnesses(&entry);
++        let pruned_bytes = wincode::serialize(&pruned).unwrap().len();
++
++        // Pruning PQ witnesses removes >97% of serialized blockstore bytes
++        let reduction_pct = (1.0 - (pruned_bytes as f64 / full_bytes as f64)) * 100.0;
++        assert!(
++            reduction_pct > 97.0,
++            "expected >97% reduction, got {reduction_pct:.2}% ({pruned_bytes} vs {full_bytes})"
++        );
++        assert!(verify_witness_bundle(&pruned, &bundle));
++
++        // Exact byte-for-byte reconstruction
++        let rebuilt = reconstruct_entry(&prev_hash, &pruned, &bundle).unwrap();
++        assert_eq!(rebuilt, entry);
++
++        // Tampering with 1 bit of public_key invalidates witness_root
++        // (unlike Entry::hash_transactions which ignores public_key!)
++        bundle.transactions[0].signatures[0].public_key[0] ^= 0x01;
++        assert!(!verify_witness_bundle(&pruned, &bundle));
++        assert_eq!(
++            reconstruct_entry(&prev_hash, &pruned, &bundle).unwrap_err(),
++            WitnessError::WitnessRootMismatch
++        );
++    }
++}
+diff --git a/feature-set/src/lib.rs b/feature-set/src/lib.rs
+index 10829ea..6fe1d88 100644
+--- a/feature-set/src/lib.rs
++++ b/feature-set/src/lib.rs
+@@ -87,6 +87,7 @@ pub struct FeatureSnapshot {
+     pub increase_tx_v1_account_lock_limit_128: bool,
+     pub reject_unregistered_static_syscalls: bool,
+     pub enable_tx_v2: bool,
++    pub enable_pq_witness_byte_pricing: bool,
+ }
+ 
+ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
+@@ -201,6 +202,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
+                 &reject_unregistered_static_syscalls::ID,
+             ),
+             enable_tx_v2: is_active(&enable_tx_v2::ID),
++            enable_pq_witness_byte_pricing: is_active(&enable_pq_witness_byte_pricing::ID),
+         }
+     }
+ }
+@@ -1700,6 +1702,11 @@ pub mod enable_tx_v2 {
+     solana_pubkey::declare_id!("TxV2Dev111111111111111111111111111111111111");
+ }
+ 
++pub mod enable_pq_witness_byte_pricing {
++    // Temporary development ID. Replace before cluster activation.
++    solana_pubkey::declare_id!("PqWtDev111111111111111111111111111111111111");
++}
++
+ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
+     [
+         (secp256k1_program_enabled::id(), "secp256k1 program"),
+@@ -2858,6 +2865,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
+             enable_tx_v2::id(),
+             "Enable V2 transactions with typed signatures",
+         ),
++        (
++            enable_pq_witness_byte_pricing::id(),
++            "Price excess PQ signature witness bytes in cost model and transaction fees",
++        ),
+         /*************** ADD NEW FEATURES HERE ***************/
+         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
+     ]
+@@ -2912,6 +2923,19 @@ mod test {
+         assert!(!features.snapshot().enable_tx_v2);
+     }
+ 
++    #[test]
++    fn test_enable_pq_witness_byte_pricing() {
++        let mut features = FeatureSet::default();
++        assert!(features.inactive().contains(&enable_pq_witness_byte_pricing::ID));
++        assert!(!features.snapshot().enable_pq_witness_byte_pricing);
++
++        features.activate(&enable_pq_witness_byte_pricing::ID, 42);
++        assert!(features.snapshot().enable_pq_witness_byte_pricing);
++
++        features.deactivate(&enable_pq_witness_byte_pricing::ID);
++        assert!(!features.snapshot().enable_pq_witness_byte_pricing);
++    }
++
+     #[test]
+     fn test_full_inflation_features_enabled_devnet_and_testnet() {
+         let mut feature_set = FeatureSet::default();
+diff --git a/fee/src/lib.rs b/fee/src/lib.rs
+index a1b9637..e542221 100644
+--- a/fee/src/lib.rs
++++ b/fee/src/lib.rs
+@@ -1,14 +1,23 @@
+ #![cfg(feature = "agave-unstable-api")]
+-use {solana_fee_structure::FeeDetails, solana_svm_transaction::svm_message::SVMStaticMessage};
++use {
++    solana_fee_structure::FeeDetails,
++    solana_svm_transaction::{
++        svm_message::SVMStaticMessage, svm_transaction::SVMStaticTransaction,
++    },
++};
++
++/// Baseline per-signature wire size for Ed25519 in TxV2 (1 B scheme + 64 B signature).
++pub const SIGNATURE_WITNESS_BASELINE_BYTES: u64 = 65;
++
++/// Granularity in bytes for byte-weighted PQ signature witness fees (1 Ed25519 signature unit).
++pub const WITNESS_FEE_UNIT_BYTES: u64 = 64;
+ 
+ /// Bools indicating the activation of features relevant
+ /// to the fee calculation.
+-// DEVELOPER NOTE:
+-// This struct may become empty at some point. It is preferable to keep it
+-// instead of removing, since fees will naturally be changed via feature-gates
+-// in the future. Keeping this struct will help keep things organized.
+-#[derive(Copy, Clone)]
+-pub struct FeeFeatures {}
++#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
++pub struct FeeFeatures {
++    pub enable_pq_witness_byte_pricing: bool,
++}
+ 
+ /// Calculate fee for `SanitizedMessage`
+ pub fn calculate_fee(
+@@ -38,6 +47,47 @@ pub fn calculate_fee_details(
+     )
+ }
+ 
++/// Calculate fee details for a statically loaded transaction, applying byte-weighted
++/// PQ signature witness pricing when `fee_features.enable_pq_witness_byte_pricing` is active.
++pub fn calculate_fee_details_for_tx(
++    transaction: &(impl SVMStaticTransaction + SVMStaticMessage),
++    lamports_per_signature: u64,
++    prioritization_fee: u64,
++    fee_features: FeeFeatures,
++) -> FeeDetails {
++    let base_sig_fee =
++        calculate_signature_fee(SignatureCounts::from(transaction), lamports_per_signature);
++    let witness_fee = if fee_features.enable_pq_witness_byte_pricing {
++        let excess_bytes = excess_witness_bytes_for_tx(transaction);
++        calculate_witness_fee(excess_bytes, lamports_per_signature)
++    } else {
++        0
++    };
++    FeeDetails::new(base_sig_fee.saturating_add(witness_fee), prioritization_fee)
++}
++
++/// Sum of signature witness wire bytes exceeding the 65-byte Ed25519 baseline.
++pub fn excess_witness_bytes_for_tx(transaction: &impl SVMStaticTransaction) -> u64 {
++    transaction
++        .signatures_iter()
++        .map(|sig| {
++            let wire_len = 1usize
++                .saturating_add(usize::from(!sig.public_key().is_empty()))
++                .saturating_add(sig.public_key().len())
++                .saturating_add(sig.signature().len()) as u64;
++            wire_len.saturating_sub(SIGNATURE_WITNESS_BASELINE_BYTES)
++        })
++        .fold(0u64, u64::saturating_add)
++}
++
++/// Calculate the additional lamport fee for signature witness bytes exceeding the Ed25519 baseline,
++/// billed per 64-byte Ed25519-equivalent unit (rounded up).
++pub fn calculate_witness_fee(excess_witness_bytes: u64, lamports_per_signature: u64) -> u64 {
++    excess_witness_bytes
++        .div_ceil(WITNESS_FEE_UNIT_BYTES)
++        .saturating_mul(lamports_per_signature)
++}
++
+ /// Calculate fees from signatures.
+ pub fn calculate_signature_fee(
+     SignatureCounts {
+@@ -123,4 +173,28 @@ mod tests {
+             10 * LAMPORTS_PER_SIGNATURE
+         );
+     }
++
++    #[test]
++    fn test_calculate_witness_fee_eliminates_pq_subsidy() {
++        const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
++
++        // Ed25519 baseline: 0 excess bytes -> 0 witness fee.
++        assert_eq!(calculate_witness_fee(0, LAMPORTS_PER_SIGNATURE), 0);
++
++        // 1-signer ML-DSA-44: 3,734 - 65 = 3,669 excess bytes -> ceil(3,669 / 64) = 58 units.
++        // Total fee = 5,000 (base) + 58 * 5,000 (witness) = 295,000 lamports (59x Ed25519).
++        let excess_1sig = 3_734 - SIGNATURE_WITNESS_BASELINE_BYTES;
++        assert_eq!(excess_1sig, 3_669);
++        assert_eq!(
++            calculate_witness_fee(excess_1sig, LAMPORTS_PER_SIGNATURE),
++            58 * LAMPORTS_PER_SIGNATURE
++        );
++
++        // 2-signer ML-DSA-44: 7,338 excess bytes -> ceil(7,338 / 64) = 115 units.
++        let excess_2sig = 2 * excess_1sig;
++        assert_eq!(
++            calculate_witness_fee(excess_2sig, LAMPORTS_PER_SIGNATURE),
++            115 * LAMPORTS_PER_SIGNATURE
++        );
++    }
+ }
+diff --git a/runtime-transaction/src/runtime_transaction.rs b/runtime-transaction/src/runtime_transaction.rs
+index fe8ea19..f576bcf 100644
+--- a/runtime-transaction/src/runtime_transaction.rs
++++ b/runtime-transaction/src/runtime_transaction.rs
+@@ -66,6 +66,9 @@ impl<T> TransactionMeta for RuntimeTransaction<T> {
+     fn instruction_data_len(&self) -> u16 {
+         self.meta.instruction_data_len
+     }
++    fn excess_signature_witness_bytes(&self) -> u64 {
++        self.meta.excess_signature_witness_bytes
++    }
+ }
+ 
+ impl<T> Deref for RuntimeTransaction<T> {
+diff --git a/runtime-transaction/src/runtime_transaction/sdk_transactions.rs b/runtime-transaction/src/runtime_transaction/sdk_transactions.rs
+index a500bbc..e5cf6d2 100644
+--- a/runtime-transaction/src/runtime_transaction/sdk_transactions.rs
++++ b/runtime-transaction/src/runtime_transaction/sdk_transactions.rs
+@@ -9,7 +9,7 @@ use {
+     },
+     solana_message::{AddressLoader, TransactionSignatureDetails},
+     solana_pubkey::Pubkey,
+-    solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMMessage},
++    solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMMessage, svm_transaction::SVMStaticTransaction},
+     solana_transaction::{
+         sanitized::{MessageHash, SanitizedTransaction},
+         versioned::{VersionedTransaction, sanitized::SanitizedVersionedTransaction},
+@@ -66,6 +66,11 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
+                 sanitized_versioned_tx.get_message(),
+             )?;
+ 
++        let excess_signature_witness_bytes =
++            crate::transaction_meta::compute_excess_signature_witness_bytes(
++                sanitized_versioned_tx.signatures_iter(),
++            );
++
+         Ok(Self {
+             transaction: sanitized_versioned_tx,
+             meta: CachedTransactionMeta {
+@@ -73,6 +78,7 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
+                 signature_details,
+                 versioned_transaction_config,
+                 instruction_data_len,
++                excess_signature_witness_bytes,
+             },
+         })
+     }
+@@ -175,6 +181,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
+                     )
+                     .expect("failed to extract test transaction configuration"),
+                 instruction_data_len: instruction_meta.instruction_data_len,
++                excess_signature_witness_bytes: 0,
+             },
+             transaction,
+         }
+diff --git a/runtime-transaction/src/runtime_transaction/transaction_view.rs b/runtime-transaction/src/runtime_transaction/transaction_view.rs
+index 48f1294..b8af340 100644
+--- a/runtime-transaction/src/runtime_transaction/transaction_view.rs
++++ b/runtime-transaction/src/runtime_transaction/transaction_view.rs
+@@ -19,7 +19,7 @@ use {
+         v1,
+     },
+     solana_pubkey::Pubkey,
+-    solana_svm_transaction::svm_message::SVMMessage,
++    solana_svm_transaction::{svm_message::SVMMessage, svm_transaction::SVMStaticTransaction},
+     solana_transaction::{
+         sanitized::{MessageHash, SanitizedTransaction},
+         versioned::VersionedTransaction,
+@@ -88,6 +88,10 @@ where
+         signature_details,
+         versioned_transaction_config,
+         instruction_data_len,
++        excess_signature_witness_bytes:
++            crate::transaction_meta::compute_excess_signature_witness_bytes(
++                transaction.signatures_iter(),
++            ),
+     })
+ }
+ 
+diff --git a/runtime-transaction/src/transaction_meta.rs b/runtime-transaction/src/transaction_meta.rs
+index b2177e4..64d266a 100644
+--- a/runtime-transaction/src/transaction_meta.rs
++++ b/runtime-transaction/src/transaction_meta.rs
+@@ -40,6 +40,9 @@ pub trait TransactionMeta {
+         feature_set: &FeatureSet,
+     ) -> Result<TransactionConfiguration, TransactionError>;
+     fn instruction_data_len(&self) -> u16;
++    fn excess_signature_witness_bytes(&self) -> u64 {
++        0
++    }
+ }
+ 
+ #[cfg_attr(feature = "dev-context-only-utils", derive(Clone))]
+@@ -49,6 +52,25 @@ pub(crate) struct CachedTransactionMeta {
+     pub(crate) signature_details: TransactionSignatureDetails,
+     pub(crate) versioned_transaction_config: VersionedTransactionConfiguration,
+     pub(crate) instruction_data_len: u16,
++    pub(crate) excess_signature_witness_bytes: u64,
++}
++
++/// Baseline per-signature wire bytes for Ed25519 (65 B in TxV2: 1 B scheme + 64 B signature).
++pub const SIGNATURE_WITNESS_BASELINE_BYTES: u64 = 65;
++
++/// Sum of witness wire bytes exceeding the 65-byte Ed25519 baseline across all typed signatures.
++pub fn compute_excess_signature_witness_bytes<'a>(
++    signatures: impl Iterator<Item = solana_typed_signature::TypedSignature<'a>>,
++) -> u64 {
++    signatures
++        .map(|sig| {
++            let wire_len = 1usize
++                .saturating_add(usize::from(!sig.public_key().is_empty()))
++                .saturating_add(sig.public_key().len())
++                .saturating_add(sig.signature().len()) as u64;
++            wire_len.saturating_sub(SIGNATURE_WITNESS_BASELINE_BYTES)
++        })
++        .fold(0u64, u64::saturating_add)
+ }
+ 
+ #[cfg_attr(feature = "dev-context-only-utils", derive(Clone))]
+diff --git a/runtime/src/bank.rs b/runtime/src/bank.rs
+index d0338ed..91f5fa4 100644
+--- a/runtime/src/bank.rs
++++ b/runtime/src/bank.rs
+@@ -3522,7 +3522,11 @@ impl Bank {
+ 
+     /// Convert Agave's active feature set into the fee crate's narrowed feature view.
+     pub fn fee_features(&self) -> FeeFeatures {
+-        FeeFeatures {}
++        FeeFeatures {
++            enable_pq_witness_byte_pricing: self
++                .feature_set
++                .is_active(&agave_feature_set::enable_pq_witness_byte_pricing::id()),
++        }
+     }
+ 
+     pub fn get_lamports_per_signature_for_blockhash(&self, hash: &Hash) -> Option<u64> {
+diff --git a/runtime/src/bank/tests.rs b/runtime/src/bank/tests.rs
+index 71d98da..65d1429 100644
+--- a/runtime/src/bank/tests.rs
++++ b/runtime/src/bank/tests.rs
+@@ -8972,7 +8972,7 @@ fn calculate_test_fee(message: &impl SVMMessage, fee_structure: &FeeStructure) -
+         message,
+         fee_structure.lamports_per_signature,
+         prioritization_fee,
+-        FeeFeatures {},
++        FeeFeatures::default(),
+     )
+ }
+ 

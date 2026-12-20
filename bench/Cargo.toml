@@ -1,0 +1,54 @@
+[package]
+name = "pq-shred-starvation-bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agave-feature-set = { path = "/workspace/agave-pq/feature-set", features = ["agave-unstable-api"] }
+agave-reserved-account-keys = { path = "/workspace/agave-pq/reserved-account-keys", features = ["agave-unstable-api"] }
+agave-shred-wire-format = { path = "/workspace/agave-pq/shred/wire-format", features = ["agave-unstable-api"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+solana-cost-model = { path = "/workspace/agave-pq/cost-model", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-entry = { path = "/workspace/agave-pq/entry", features = ["agave-unstable-api"] }
+solana-fee = { path = "/workspace/agave-pq/fee", features = ["agave-unstable-api"] }
+solana-hash = "4.7.0"
+solana-instruction = "4.0.0"
+solana-keypair = "4.0.1"
+solana-message = "6.0.0"
+solana-ml-dsa-keypair = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+solana-pubkey = { version = "4.4.0", features = ["rand"] }
+solana-runtime-transaction = { path = "/workspace/agave-pq/runtime-transaction", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-sdk-ids = "3.1.0"
+solana-signer = "4.0.0"
+solana-svm-transaction = "8.0.0"
+solana-system-interface = { version = "3.3.0", features = ["alloc", "serde", "wincode"] }
+solana-transaction = { version = "6.0.0", features = ["wincode"] }
+solana-transaction-status-client-types = { path = "/workspace/agave-pq/transaction-status-client-types", features = ["agave-unstable-api"] }
+solana-typed-signature = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+wincode = { version = "0.6.3", features = ["derive"] }
+
+[patch.crates-io]
+agave-transaction-view = { git = "https://github.com/blueshift-gg/agave-sdk", rev = "c166a83aac9916df582248527c81256b0e2aec05" }
+solana-message = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+solana-svm-transaction = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+solana-transaction = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+solana-typed-signature = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
+crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
+
+[patch."https://github.com/blueshift-gg/solana-sdk"]
+solana-address = { version = "=2.9.1", registry = "crates-io" }
+solana-frozen-abi = { version = "=3.9.1", registry = "crates-io" }
+solana-frozen-abi-macro = { version = "=3.7.0", registry = "crates-io" }
+solana-hash = { version = "=4.7.0", registry = "crates-io" }
+solana-instruction = { version = "=4.0.0", registry = "crates-io" }
+solana-instruction-error = { version = "=3.1.0", registry = "crates-io" }
+solana-pubkey = { version = "=4.4.0", registry = "crates-io" }
+solana-sanitize = { version = "=3.0.1", registry = "crates-io" }
+solana-sdk-ids = { version = "=3.1.0", registry = "crates-io" }
+solana-sha256-hasher = { version = "=3.1.0", registry = "crates-io" }
+solana-short-vec = { version = "=3.3.0", registry = "crates-io" }
+solana-signature = { version = "=3.6.0", registry = "crates-io" }
+solana-signer = { version = "=4.0.0", registry = "crates-io" }
+solana-transaction-error = { version = "=4.1.0", registry = "crates-io" }
