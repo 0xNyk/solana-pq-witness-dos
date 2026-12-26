@@ -25,7 +25,7 @@ All numbers below are measured directly by compiling against `apfitzge/agave` (`
 
 ## Repository Contents
 
-- `bench/`: Standalone Rust benchmark crate (`pq-shred-starvation-bench`) linked directly to `/workspace/agave-pq`.
+- `bench/`: Standalone Rust benchmark crate (`pq-shred-starvation-bench`) linked to the patched Agave crates from [`apfitzge/agave`](https://github.com/apfitzge/agave) at `bb49249` (branch `pq-witness-separation-and-fee-fix`), fetched by Cargo as pinned git dependencies.
 - `benchmark-results.json`: Complete raw before-and-after telemetry emitted by `cargo run`.
 - `pq-shred-starvation-chart.png`: Dark-mode 3-panel comparison chart generated directly from `benchmark-results.json`.
 - `agave-pq-witness-separation.patch`: Clean `git diff` against `apfitzge/agave` (`pq_tx_sdk_integration` @ `6f54b247`, branch `pq-witness-separation-and-fee-fix`).
@@ -43,12 +43,13 @@ All numbers below are measured directly by compiling against `apfitzge/agave` (`
 
 ```bash
 # 1. Run all unit and regression tests across the 6 modified Agave crates (485 passed, 0 failed)
-cd /workspace/agave-pq
+git clone --branch pq-witness-separation-and-fee-fix https://github.com/apfitzge/agave.git agave-pq
+cd agave-pq && git checkout bb49249413375707a7c8d1a55e782296b3a28905
 cargo test -p agave-feature-set -p solana-runtime-transaction -p solana-fee -p solana-cost-model -p solana-entry -p solana-transaction-status-client-types
 
 # 2. Run the reproducible before/after benchmark
-cd /workspace/solana-pq-track2-witness-dos/bench
-CARGO_TARGET_DIR=/workspace/agave-pq/target cargo run --quiet > ../benchmark-results.json
+cd ../bench   # from the repository root
+cargo run --release --quiet > ../benchmark-results.json
 ```
 
 ### Verified `cargo test` Results (485 Passed, 0 Failed)

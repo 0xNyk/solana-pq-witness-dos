@@ -4,27 +4,27 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-agave-feature-set = { path = "/workspace/agave-pq/feature-set", features = ["agave-unstable-api"] }
-agave-reserved-account-keys = { path = "/workspace/agave-pq/reserved-account-keys", features = ["agave-unstable-api"] }
-agave-shred-wire-format = { path = "/workspace/agave-pq/shred/wire-format", features = ["agave-unstable-api"] }
+agave-feature-set = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api"] }
+agave-reserved-account-keys = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api"] }
+agave-shred-wire-format = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-solana-cost-model = { path = "/workspace/agave-pq/cost-model", features = ["agave-unstable-api", "dev-context-only-utils"] }
-solana-entry = { path = "/workspace/agave-pq/entry", features = ["agave-unstable-api"] }
-solana-fee = { path = "/workspace/agave-pq/fee", features = ["agave-unstable-api"] }
+solana-cost-model = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-entry = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api"] }
+solana-fee = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api"] }
 solana-hash = "4.7.0"
 solana-instruction = "4.0.0"
 solana-keypair = "4.0.1"
 solana-message = "6.0.0"
 solana-ml-dsa-keypair = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
 solana-pubkey = { version = "4.4.0", features = ["rand"] }
-solana-runtime-transaction = { path = "/workspace/agave-pq/runtime-transaction", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-runtime-transaction = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-sdk-ids = "3.1.0"
 solana-signer = "4.0.0"
 solana-svm-transaction = "8.0.0"
 solana-system-interface = { version = "3.3.0", features = ["alloc", "serde", "wincode"] }
 solana-transaction = { version = "6.0.0", features = ["wincode"] }
-solana-transaction-status-client-types = { path = "/workspace/agave-pq/transaction-status-client-types", features = ["agave-unstable-api"] }
+solana-transaction-status-client-types = { git = "https://github.com/apfitzge/agave", rev = "bb49249413375707a7c8d1a55e782296b3a28905", features = ["agave-unstable-api"] }
 solana-typed-signature = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
 wincode = { version = "0.6.3", features = ["derive"] }
 
