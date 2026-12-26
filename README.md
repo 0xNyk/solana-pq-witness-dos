@@ -43,12 +43,11 @@ All numbers below are measured directly by compiling against `apfitzge/agave` (`
 
 ```bash
 # 1. Run all unit and regression tests across the 6 modified Agave crates (485 passed, 0 failed)
-git clone --branch pq-witness-separation-and-fee-fix https://github.com/apfitzge/agave.git agave-pq
-cd agave-pq && git checkout bb49249413375707a7c8d1a55e782296b3a28905
-cargo test -p agave-feature-set -p solana-runtime-transaction -p solana-fee -p solana-cost-model -p solana-entry -p solana-transaction-status-client-types
+git clone --branch pq-witness-separation-and-fee-fix https://github.com/apfitzge/agave.git ../agave-pq
+(cd ../agave-pq && git checkout bb49249413375707a7c8d1a55e782296b3a28905 && cargo test -p agave-feature-set -p solana-runtime-transaction -p solana-fee -p solana-cost-model -p solana-entry -p solana-transaction-status-client-types)
 
 # 2. Run the reproducible before/after benchmark
-cd ../bench   # from the repository root
+cd bench
 cargo run --release --quiet > ../benchmark-results.json
 ```
 
